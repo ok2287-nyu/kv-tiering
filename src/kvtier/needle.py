@@ -232,6 +232,7 @@ def run_trial(
     qcfg: QuantConfig | None = None,
     eos_ids: set[int] | None = None,
     query_after: bool = False,
+    plans_out: list | None = None,
 ) -> list[dict]:
     """Run every method on one prompt.
 
@@ -268,6 +269,8 @@ def run_trial(
     rows = []
     for spec in specs:
         plan, extra = make_plan(spec, dims, T, scores, window, qcfg)
+        if plans_out is not None:  # the demo draws each method's tier map
+            plans_out.append(plan)
         cache = apply_plan(clone_cache(base), plan, qcfg)
         if query_after:
             _feed(model, cache, ids[:, qs:-1], qs)  # the question, read through the compressed document

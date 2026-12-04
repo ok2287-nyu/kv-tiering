@@ -10,3 +10,5 @@ logs/*
 *.out
 *.err
 results/raw/
+demo/out/
+demo/haystack.txt

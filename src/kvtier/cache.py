@@ -74,7 +74,10 @@ def prefill(model, input_ids: torch.Tensor) -> PrefillResult:
         input_ids = input_ids.unsqueeze(0)
     if input_ids.shape[0] != 1:
         raise ValueError("batch size 1 only (batched serving is out of scope)")
-    out = model(input_ids=input_ids, use_cache=True)
+    # Only the last position's logits are used. Computing all of them costs
+    # T x vocab (151,936) entries: ~2.5 GB in bf16 at 8k tokens, enough to run
+    # a 6 GB laptop GPU out of memory. logits_to_keep=1 gives identical results.
+    out = model(input_ids=input_ids, use_cache=True, logits_to_keep=1)
     return PrefillResult(
         cache=out.past_key_values,
         last_logits=out.logits[0, -1].float(),
