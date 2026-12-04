@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from .cache import cache_len, clone_cache, greedy_generate, prefill_split
+from .cache import cache_len, clone_cache, greedy_generate, prefill, prefill_split
 from .importance import record_attention
 from .memory import plan_bytes
 from .model import ModelDims
@@ -102,6 +102,7 @@ class Prompt:
     needle_span: tuple[int, int]  # token indices [start, end) in ids
     length: int
     depth: float
+    query_start: int | None = None  # index where the question (after the document) begins
 
 
 def _sentence_end_after(tok, hay: list[int], pos: int, search: int = 200) -> int:
@@ -136,6 +137,7 @@ def build_prompt(tok, hay_ids: list[int], length: int, depth: float, needle: Nee
         needle_span=(start, start + len(nd_ids)),
         length=len(ids),
         depth=depth,
+        query_start=len(pre_ids) + len(hay) + len(nd_ids),
     )
 
 
@@ -211,6 +213,15 @@ def needle_stats(plan: TierPlan, span: tuple[int, int]) -> dict:
 
 
 @torch.no_grad()
+def _feed(model, cache, tokens: torch.Tensor, start_position: int) -> None:
+    """Append ``tokens`` to the cache at their true positions (no output needed)."""
+    if tokens.shape[1] == 0:
+        return
+    pos = torch.arange(start_position, start_position + tokens.shape[1], device=model.device)[None]
+    model(input_ids=tokens, past_key_values=cache, position_ids=pos, use_cache=True)
+
+
+@torch.no_grad()
 def run_trial(
     model,
     tok,
@@ -220,20 +231,47 @@ def run_trial(
     max_new_tokens: int = 16,
     qcfg: QuantConfig | None = None,
     eos_ids: set[int] | None = None,
+    query_after: bool = False,
 ) -> list[dict]:
+    """Run every method on one prompt.
+
+    ``query_after=False`` (default): the whole prompt, question included, is
+    prefilled before compression, so importance is scored by attention from
+    the question ("query-aware" compression).
+
+    ``query_after=True``: only the document (chat prefix + haystack with the
+    needle) is prefilled and compressed; importance is scored from the last
+    tokens of the *document*, which know nothing about the question. The
+    question is then fed through the compressed cache (its own K/V appended
+    at full precision, as any new tokens are) and the answer generated. This
+    is the "compress once, ask later" setting (e.g. a cached document reused
+    across questions). The memory ratio refers to the compressed document.
+    """
     qcfg = qcfg or QuantConfig()
     dims = ModelDims.from_config(model.config)
     need_cum = any(s.name == "h2o" or s.params.get("scores") == "cumulative" for s in specs)
     ids = prompt.ids.to(model.device)
-    with record_attention(model, window=window, cumulative=need_cum) as rec:
-        sp = prefill_split(model, ids)
+    if query_after:
+        qs = prompt.query_start
+        if qs is None:
+            raise ValueError("prompt has no query_start")
+        with record_attention(model, window=window, cumulative=need_cum) as rec:
+            base = prefill(model, ids[:, :qs]).cache
+        last_token, last_position = int(ids[0, -1]), ids.shape[1] - 1
+    else:
+        with record_attention(model, window=window, cumulative=need_cum) as rec:
+            sp = prefill_split(model, ids)
+        base = sp.cache
+        last_token, last_position = sp.last_token, sp.last_position
     scores = rec.result()
-    T = cache_len(sp.cache)
+    T = cache_len(base)
     rows = []
     for spec in specs:
         plan, extra = make_plan(spec, dims, T, scores, window, qcfg)
-        cache = apply_plan(clone_cache(sp.cache), plan, qcfg)
-        out = greedy_generate(model, cache, sp.last_token, sp.last_position, max_new_tokens, eos_ids)
+        cache = apply_plan(clone_cache(base), plan, qcfg)
+        if query_after:
+            _feed(model, cache, ids[:, qs:-1], qs)  # the question, read through the compressed document
+        out = greedy_generate(model, cache, last_token, last_position, max_new_tokens, eos_ids)
         del cache
         answer = tok.decode(out, skip_special_tokens=True).strip()
         rows.append(

@@ -161,9 +161,11 @@ def _sweep(args, cfg, out_path, model, tok):
             needle = make_needle(rng)
             prompt = build_prompt(tok, hay_ids, L, d, needle, rng)
             ts = time.time()
-            rows = run_trial(model, tok, prompt, specs, window, cfg.get("max_new_tokens", 16), qcfg, eos)
+            rows = run_trial(model, tok, prompt, specs, window, cfg.get("max_new_tokens", 16), qcfg, eos,
+                             query_after=cfg.get("query_after", False))
             for row in rows:
-                row.update(trial=tid, length=L, depth=d, rep=r, needle=needle.value, prompt_tokens=prompt.length, **prov)
+                row.update(trial=tid, length=L, depth=d, rep=r, needle=needle.value, prompt_tokens=prompt.length,
+                           query_after=cfg.get("query_after", False), **prov)
             # One write per trial: if the job is killed, a trial is either
             # fully recorded or absent, never half-written (resume relies on it).
             fout.write("".join(json.dumps(row) + "\n" for row in rows))

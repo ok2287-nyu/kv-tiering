@@ -273,3 +273,51 @@ def test_wilson_and_mcnemar():
     assert mcnemar_exact(a, a)[2] == 1.0
     d, dlo, dhi = paired_bootstrap_diff(a, b)
     assert dlo < d < dhi
+
+
+def test_query_after_matches_query_in_prompt_without_compression(model, tok):
+    # With the full cache, "compress the document, then ask" must answer
+    # exactly like "ask inside the prompt": only the token feeding order
+    # differs. Otherwise differences under compression could be artefacts.
+    import torch
+
+    from kvtier.cache import cache_len, decode_step, prefill, prefill_split
+    from kvtier.needle import _feed
+
+    hay = tok(load_haystack_text("synthetic", n_chars=20_000)).input_ids
+    p = build_prompt(tok, hay, 300, 0.5, Needle("Oslo", "4812337"), random.Random(3))
+    ids = p.ids.to(model.device)
+    qs = p.query_start
+    assert 0 < p.needle_span[1] <= qs < ids.shape[1] - 1
+
+    sp = prefill_split(model, ids)
+    ref = decode_step(model, sp.last_token, sp.cache, sp.last_position)
+    c = prefill(model, ids[:, :qs]).cache
+    _feed(model, c, ids[:, qs:-1], qs)
+    assert cache_len(c) == ids.shape[1] - 1
+    got = decode_step(model, int(ids[0, -1]), c, ids.shape[1] - 1)
+    assert torch.allclose(ref, got, atol=1e-3), (ref - got).abs().max()
+
+    specs = expand_methods([{"name": "full"}, {"name": "tiered"}, {"name": "streaming"}], [0.3])
+    a = run_trial(model, tok, p, specs, window=16, max_new_tokens=4)
+    b = run_trial(model, tok, p, specs, window=16, max_new_tokens=4, query_after=True)
+    assert a[0]["answer"] == b[0]["answer"]  # full cache: identical
+    assert all(r["ratio"] <= 0.3 + 1e-9 for r in b[1:])
+
+
+def test_query_after_sweep_end_to_end(model, tok, tmp_path):
+    import sys
+    from pathlib import Path
+
+    import yaml
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments"))
+    import needle as needle_cli
+
+    cfg = {"haystack": "synthetic", "out": str(tmp_path / "q.jsonl"), "lengths": [400], "depths": [0.5],
+           "reps": 1, "window": 16, "max_new_tokens": 4, "budgets": [0.3], "query_after": True,
+           "methods": [{"name": "full"}, {"name": "tiered"}, {"name": "window_evict"}]}
+    (tmp_path / "c.yaml").write_text(yaml.safe_dump(cfg))
+    needle_cli.main(["--config", str(tmp_path / "c.yaml")], model=model, tok=tok)
+    rows = [json.loads(x) for x in open(cfg["out"])]
+    assert len(rows) == 3 and all(r["query_after"] is True for r in rows)
