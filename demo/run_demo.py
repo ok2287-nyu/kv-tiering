@@ -122,7 +122,8 @@ def plot_tiers(tok, prompt, rows, plans, path: Path):
     gs = fig.add_gridspec(2, 2, height_ratios=[len(keep), len(keep) * 1.3], width_ratios=[40, 1], hspace=0.75, wspace=0.03)
     ax1 = fig.add_subplot(gs[0, 0])
     ax2 = fig.add_subplot(gs[1, 0])
-    cax = fig.add_subplot(gs[:, 1])
+    cax = fig.add_subplot(gs[0, 1])
+    cax2 = fig.add_subplot(gs[1, 1])
 
     im = ax1.imshow(mean_bits, aspect="auto", cmap=cmap, vmin=0, vmax=16, interpolation="nearest")
     ax1.set_yticks(range(len(keep)), names, color=INK, fontsize=9)
@@ -139,17 +140,22 @@ def plot_tiers(tok, prompt, rows, plans, path: Path):
                      color=INK, fontsize=8, annotation_clip=False,
                      arrowprops=dict(arrowstyle="-|>", color=INK2, lw=0.8))
 
-    zoom = mean_bits[:, lo:hi]
-    ax2.imshow(zoom, aspect="auto", cmap=cmap, vmin=0, vmax=16, interpolation="nearest")
+    # The zoom shows COVERAGE, not mean bits: the share of (layer, head) cache
+    # entries that still hold each token at any precision. A mean hides the
+    # difference that decides the answer: 3 mean bits can be "evicted in 81% of
+    # heads, 16-bit in 19%" (eviction) or "2-bit in most heads" (tiered).
+    keep_pct = torch.stack([(p.key_bits > 0).float().mean(dim=(0, 1)) for _, p in keep]).numpy() * 100
+    zoom = keep_pct[:, lo:hi]
+    im2 = ax2.imshow(zoom, aspect="auto", cmap=cmap, vmin=0, vmax=100, interpolation="nearest")
     toks = [tok.decode([t]).replace("\n", "\\n") for t in prompt.ids[0, lo:hi].tolist()]
     ax2.set_xticks(range(hi - lo), toks, rotation=60, ha="right", fontsize=7, color=INK)
     ax2.set_yticks(range(len(keep)), [n.split("  (")[0] for n in names], color=INK, fontsize=9)
-    ax2.set_title("Zoom on the hidden fact: mean bits per token (0 = evicted everywhere)", loc="left", color=INK, fontsize=10)
+    ax2.set_title("Zoom on the hidden fact: % of cache entries (layer × head) that still hold each token, at any precision",
+                  loc="left", color=INK, fontsize=10)
     for i in range(zoom.shape[0]):
         for j in range(zoom.shape[1]):
             v = zoom[i, j]
-            label = "0" if v == 0 else (f"{v:.0f}" if v >= 9.95 else f"{v:.1f}")
-            ax2.text(j, i, label, ha="center", va="center", fontsize=5.5, color=SURFACE if v > 8 else INK)
+            ax2.text(j, i, f"{v:.0f}", ha="center", va="center", fontsize=6, color=SURFACE if v > 55 else INK)
     for j in range(s0 - lo, s1 - lo):
         ax2.get_xticklabels()[j].set_fontweight("bold")
     for ax in (ax1, ax2):
@@ -160,6 +166,10 @@ def plot_tiers(tok, prompt, rows, plans, path: Path):
     cb.set_label("mean bits per cache entry", color=INK2, fontsize=8)
     cb.set_ticks([0, 2, 4, 8, 16])
     cb.outline.set_visible(False)
+    cb2 = fig.colorbar(im2, cax=cax2)
+    cb2.set_label("% of entries kept", color=INK2, fontsize=8)
+    cb2.set_ticks([0, 25, 50, 75, 100])
+    cb2.outline.set_visible(False)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=170, bbox_inches="tight", facecolor=SURFACE)
     plt.close(fig)
