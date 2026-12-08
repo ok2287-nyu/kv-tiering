@@ -18,6 +18,16 @@ NYU CSCI-GA 3033-091 (Fall 2026) final project.
 computed, not measured. Eviction physically removes tokens, so its savings are
 real. No speed or latency claims are made.
 
+## Demo
+
+```bash
+python demo/prepare.py            # once: model + document text, so the demo runs offline
+python demo/run_demo.py --scan 8   # which methods answer correctly at 10% memory, per seed
+python demo/run_demo.py --seed 3   # one run: answers side by side + tier map image
+```
+
+Setup on a Windows laptop and what to say while it runs: `docs/demo.md`.
+
 ## Layout
 
 ```
@@ -27,7 +37,7 @@ scripts/        HPC setup, Slurm jobs, smoke run
 docs/           architecture & design decisions, TA feedback
 experiments/    needle sweep + summary (bootstrap CIs), YAML configs
 results/        sweep outputs (JSONL) and summaries
-demo/           (next) side-by-side demo
+demo/           live demo (run_demo.py) and offline preparation (prepare.py)
 ```
 
 ## Quick start (any machine, CPU, ~1 min)
