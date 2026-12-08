@@ -176,15 +176,25 @@ def plot_tiers(tok, prompt, rows, plans, path: Path):
 
 
 def open_file(path: Path):
+    """Open the image in the default viewer. Falls back to Explorer on Windows,
+    and says how to open it by hand if nothing works (it may also open *behind*
+    the terminal window)."""
+    path = Path(path).resolve()
     try:
         if sys.platform.startswith("win"):
-            os.startfile(str(path))  # noqa: S606 (Windows only)
+            try:
+                os.startfile(str(path))  # noqa: S606 (Windows only)
+            except OSError:
+                subprocess.run(["explorer", str(path)], check=False)
         elif sys.platform == "darwin":
             subprocess.run(["open", str(path)], check=False)
         else:
             subprocess.run(["xdg-open", str(path)], check=False, stderr=subprocess.DEVNULL)
-    except OSError:
-        pass
+        print("(opening the image; if it doesn't appear, check behind this window)")
+    except OSError as e:
+        print(f"(couldn't open the image automatically: {e})")
+    if sys.platform.startswith("win"):
+        print(f'To open it by hand:  ii "{path}"')
 
 
 def main(argv=None, model=None, tok=None):
