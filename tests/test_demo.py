@@ -35,3 +35,25 @@ def test_demo_scan(model, tmp_path, capsys):
     run_demo.main(["--length", "500", "--budget", "0.3", "--haystack", "synthetic", "--scan", "2", "--out", str(tmp_path)],
                   model=model, tok=tok)
     assert "Pick a seed" in capsys.readouterr().out
+
+
+def test_budget_animation(model, tmp_path, capsys):
+    sys.path.insert(0, str(ROOT / "demo"))
+    sys.path.insert(0, str(ROOT / "tests"))
+    import animate_budget
+    from test_needle_harness import CharTokenizer
+
+    tok = CharTokenizer(model.config.vocab_size)
+    frames = animate_budget.main(
+        ["--length", "600", "--budgets", "0.05", "0.1", "0.2", "0.3", "--haystack", "synthetic",
+         "--out", str(tmp_path), "--no-open", "--fps", "1"],
+        model=model, tok=tok,
+    )
+    # 0.05 is below the protected tokens at this length and is skipped
+    assert [f["budget"] for f in frames] == [0.1, 0.2, 0.3] or [f["budget"] for f in frames] == [0.2, 0.3]
+    for f in frames:
+        for m in f["methods"]:
+            assert abs(sum(m["tiers"].values()) - 1) < 1e-6
+            assert m["ratio"] <= f["budget"] + 1e-9
+            assert m["correct"] in (True, False)
+    assert len(list(tmp_path.glob("*.gif"))) == 1 and len(list(tmp_path.glob("*.png"))) == 1
