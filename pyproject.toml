@@ -8,6 +8,9 @@ version = "0.1.0"
 description = "Importance-aware mixed-precision KV-cache compression"
 requires-python = ">=3.10"
 
+[project.scripts]
+kvt-demo = "kvtier.demo:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

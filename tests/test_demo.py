@@ -57,3 +57,26 @@ def test_budget_animation(model, tmp_path, capsys):
             assert m["ratio"] <= f["budget"] + 1e-9
             assert m["correct"] in (True, False)
     assert len(list(tmp_path.glob("*.gif"))) == 1 and len(list(tmp_path.glob("*.png"))) == 1
+
+
+def test_package_entry_point_dispatches(monkeypatch):
+    """python -m kvtier.demo forwards to the scripts in demo/."""
+    from kvtier import demo as entry
+
+    calls = []
+    real_load = entry._load
+
+    def fake_load(name):
+        mod = real_load(name)  # the script must exist and import cleanly
+        monkeypatch.setattr(mod, "main", lambda *a: calls.append((name, a)))
+        return mod
+
+    monkeypatch.setattr(entry, "_load", fake_load)
+    entry.main(["--seed", "3", "--length", "4096"])
+    entry.main(["animate", "--seed", "3"])
+    entry.main(["prepare"])
+    assert calls == [
+        ("run_demo", (["--seed", "3", "--length", "4096"],)),
+        ("animate_budget", (["--seed", "3"],)),
+        ("prepare", ()),
+    ]

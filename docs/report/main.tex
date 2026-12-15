@@ -108,7 +108,7 @@ Quantization is \emph{simulated}: each entry is rounded to its tier's grid and w
 
 \paragraph{Statistics.} 95\% Wilson intervals~\cite{wilson1927} for accuracies; exact McNemar tests~\cite{mcnemar1947} for paired comparisons on the same prompts; paired bootstrap intervals over passages for $\Delta$NLL.
 
-\paragraph{Verification.} Unit tests (71) check that an all-16-bit plan reproduces the original logits bit-exactly, that eviction equals masking the evicted tokens, that the custom attention function matches eager attention, and that every plan fits its budget. An independent re-run reproduced all 3,105 needle answers (135 prompts $\times$ 23 configurations) identically. One early run was corrupted by two concurrent jobs writing the same results file; we added a file lock and per-row consistency checks and re-ran the sweep cleanly.
+\paragraph{Verification.} Unit tests (72) check that an all-16-bit plan reproduces the original logits bit-exactly, that eviction equals masking the evicted tokens, that the custom attention function matches eager attention, and that every plan fits its budget. An independent re-run reproduced all 3,105 needle answers (135 prompts $\times$ 23 configurations) identically. One early run was corrupted by two concurrent jobs writing the same results file; we added a file lock and per-row consistency checks and re-ran the sweep cleanly.
 
 %% ---------------------------------------------------------------------------
 \section{Results}

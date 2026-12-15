@@ -33,6 +33,7 @@ Needs ~4 GB free GPU memory at 8k tokens (Qwen2.5-1.5B weights ≈ 3 GB).
 ```powershell
 python demo/run_demo.py --scan 8          # 8 random facts: who answers correctly at 10% memory
 python demo/run_demo.py --seed 3          # the live run with a seed you picked
+# same thing via the package entry point: python -m kvtier.demo --seed 3
 ```
 
 `--scan` lists, for each seed, which methods got it right. Pick a seed that

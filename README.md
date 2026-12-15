@@ -49,18 +49,24 @@ real. No speed or latency claims are made.
 
 ## Demo
 
+The demo's entry point is in the package, `src/kvtier/demo.py` (it runs the
+scripts in `demo/`). From a clone with `pip install -e .`:
+
 ```bash
-python demo/prepare.py            # once: model + document text, so the demo runs offline
-python demo/run_demo.py --scan 8   # which methods answer correctly at 10% memory, per seed
-python demo/run_demo.py --seed 3   # one run: answers side by side + tier map image
+python -m kvtier.demo prepare                         # once: model + document text, so the demo runs offline
+python -m kvtier.demo --scan 8                        # which methods answer correctly at 10% memory, per seed
+python -m kvtier.demo --seed 3 --length 4096          # one run: answers side by side + tier map image
+python -m kvtier.demo animate --seed 3 --length 4096  # budget-sweep animation (GIF)
 ```
 
+`kvt-demo ...` is the same command, and `python demo/run_demo.py ...` still
+works. Needs an NVIDIA GPU with about 6 GB (tested on an RTX 4050 laptop GPU).
 Setup on a Windows laptop and what to say while it runs: `docs/demo.md`.
 
 ## Layout
 
 ```
-src/kvtier/     cache access, quantizer, tier plans, memory accounting
+src/kvtier/     cache access, quantizer, tier plans, memory accounting, demo entry point
 tests/          verification tests (run before any reported result)
 scripts/        HPC setup, Slurm jobs, smoke run
 docs/           report (docs/report), architecture & design decisions, demo notes, TA feedback
@@ -79,7 +85,7 @@ git clone https://github.com/ok2287-nyu/kv-tiering.git
 cd kv-tiering
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt && pip install -e .
-python -m pytest -q          # expect: 71 passed
+python -m pytest -q          # expect: 72 passed
 ```
 
 ## NYU HPC Cloud Bursting
