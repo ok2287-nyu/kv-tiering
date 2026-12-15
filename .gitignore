@@ -22,3 +22,4 @@ docs/report/*.fls
 docs/report/*.fdb_latexmk
 docs/report/*.out
 docs/report/build.log
+docs/report/comment.cut
