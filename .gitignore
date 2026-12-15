@@ -12,3 +12,13 @@ logs/*
 results/raw/
 demo/out/
 demo/haystack.txt
+
+# LaTeX build files
+docs/report/*.aux
+docs/report/*.log
+docs/report/*.bbl
+docs/report/*.blg
+docs/report/*.fls
+docs/report/*.fdb_latexmk
+docs/report/*.out
+docs/report/build.log
