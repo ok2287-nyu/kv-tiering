@@ -8,10 +8,39 @@ Qwen2.5-1.5B-Instruct.
 
 NYU CSCI-GA 3033-091 (Fall 2026) final project.
 
-> **Status (Nov 21):** verification tests pass on Qwen2.5-1.5B (A100).
-> Importance scoring, baselines (StreamingLLM, H2O, SnapKV-like, uniform
-> int4/int2), the tiered allocator and the needle harness are implemented.
-> Next: first curves, rate–distortion plots, ablations, demo.
+**Report:** [`docs/report/main.pdf`](docs/report/main.pdf) (ACM format; LaTeX source alongside).
+
+## Results
+
+Qwen2.5-1.5B-Instruct, one A100. All methods are held to the same accounted
+memory; *SnapKV-style* uses exactly the same importance scores as *tiered*, so
+the gap between them is the allocation alone.
+
+**Needle in a haystack** (135 prompts: 4k/8k/16k tokens × 9 depths × 5; question at the end):
+
+| memory | tiered (ours) | SnapKV-style | StreamingLLM | H2O |
+|---|---|---|---|---|
+| 5% | **39%** | 5% | 0% | 0% |
+| 10% | **82%** | 20% | 3% | 0% |
+| 20% | **98%** | 53% | 15% | 5% |
+| 30% | **100%** | 81% | 26% | 11% |
+| 50% | **100%** | 96% | 54% | 22% |
+
+Full cache 100%; uniform 4-bit (31.25% memory) 100%; uniform 2-bit (18.75%) 81%.
+Tiered beats every eviction baseline at every budget (exact McNemar p < 1e-4;
+vs SnapKV-style at 50%, p = 0.03) and *ties* uniform 2-bit with about half its
+memory (p = 0.88).
+
+**Plain-text continuation** (60 WikiText passages, ΔNLL vs full cache, nats/token, lower is better):
+at 10% memory tiered +0.018, SnapKV-style +0.066, H2O +0.068, StreamingLLM
++0.076; uniform 2-bit at 18.75% +0.072.
+
+**Where it fails:** if the document is compressed *before* the question is seen,
+tiered at 10% drops from 85% to 13% while uniform 2-bit is unaffected (89%).
+The method is query-aware: use it when the question is known at compression
+time, uniform quantization otherwise.
+
+Ablations, the per-token case study and the depth analysis are in the report.
 
 **What is measured vs. accounted.** Quantization is *simulated*
 (quantize → dequantize, tensors stay bf16), so its memory savings are
@@ -34,7 +63,7 @@ Setup on a Windows laptop and what to say while it runs: `docs/demo.md`.
 src/kvtier/     cache access, quantizer, tier plans, memory accounting
 tests/          verification tests (run before any reported result)
 scripts/        HPC setup, Slurm jobs, smoke run
-docs/           architecture & design decisions, TA feedback
+docs/           report (docs/report), architecture & design decisions, demo notes, TA feedback
 experiments/    needle sweep + summary (bootstrap CIs), YAML configs
 results/        sweep outputs (JSONL) and summaries
 demo/           live demo (run_demo.py) and offline preparation (prepare.py)
@@ -50,7 +79,7 @@ git clone https://github.com/ok2287-nyu/kv-tiering.git
 cd kv-tiering
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt && pip install -e .
-python -m pytest -q          # expect: 49 passed
+python -m pytest -q          # expect: 71 passed
 ```
 
 ## NYU HPC Cloud Bursting
@@ -103,6 +132,15 @@ scores the next 256 tokens through it (every token, including the first,
 depends on the compressed cache). The summary reports ΔNLL vs the full cache,
 paired per text. Ablation variants are tagged methods in the config
 (`tag:`); the summary compares each with default tiered on the same prompts.
+
+Figures for the report:
+
+```bash
+python experiments/plot_needle.py results/needle_main.jsonl   # rate–distortion curve + depth heatmaps
+python demo/animate_budget.py --seed 3 --length 4096          # budget-sweep animation (laptop GPU is enough)
+```
+
+Build the report: `cd docs/report && latexmk -pdf main.tex` (acmart class included).
 
 Analysis tools (no GPU needed unless noted):
 

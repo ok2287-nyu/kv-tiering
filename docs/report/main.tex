@@ -1,0 +1,270 @@
+\documentclass[sigconf,nonacm]{acmart}
+
+\usepackage{booktabs}
+\usepackage{multirow}
+
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+
+\begin{document}
+
+\title{Spending the KV-Cache Budget Where Attention Goes}
+\subtitle{Importance-aware mixed-precision compression, and where it stops working}
+
+\author{Ojaswi (ok2287)}
+\affiliation{%
+  \institution{New York University, Courant Institute}
+  \city{New York}
+  \state{NY}
+  \country{USA}}
+\email{ok2287@nyu.edu}
+
+\begin{abstract}
+The key--value (KV) cache, not the weights, limits how much context a GPU can serve: for Qwen2.5-1.5B it costs 28~KiB per token, so one 32k-token conversation needs about 30\% of the model's own memory. The two standard fixes sit at opposite extremes. Eviction keeps a few tokens at full precision and deletes the rest; uniform quantization keeps every token at low precision but cannot go below about 19\% of the original size once group scales are stored. We study the space in between: under a fixed, guaranteed byte budget, each token in each layer and KV head receives 16, 4 or 2 bits, or is evicted, according to an attention-based importance score. The closest prior work, MiKV, keeps all tokens and quantizes unimportant ones; our allocator includes eviction as a tier and therefore reaches 5--10\% of the cache. On a needle-in-a-haystack benchmark (135 prompts, 4k--16k tokens), the tiered cache retrieves the fact 82\% of the time at 10\% memory, against 20\% for SnapKV-style eviction using \emph{identical} scores, 3\% for StreamingLLM and 0\% for H2O; it ties uniform 2-bit quantization (81\%), which needs 18.8\% memory. On plain-text continuation it removes about three quarters of SnapKV-style eviction's perplexity damage. Ablations show the score matters more than the precision: our allocator fed H2O's cumulative score retrieves nothing at 10\%. Finally, we locate the method's boundary: when the question arrives after compression, accuracy at 10\% falls from 85\% to 13\% and uniform quantization wins. Importance-aware mixed precision is a query-aware method.
+\end{abstract}
+
+\keywords{KV cache, quantization, eviction, long-context inference, rate--distortion}
+
+\maketitle
+
+%% ---------------------------------------------------------------------------
+\section{Introduction}
+
+Autoregressive generation attends from each new token to the keys and values of every earlier token. To avoid recomputing them, inference systems store them once in the KV cache. Its size is $2 \times L \times H_{kv} \times d \times 2$ bytes per token for $L$ layers, $H_{kv}$ KV heads of dimension $d$ and 16-bit storage. For Qwen2.5-1.5B-Instruct~\cite{qwen2025qwen25} ($L{=}28$, $H_{kv}{=}2$, $d{=}128$) that is 28~KiB per token: 896~MiB for a single 32k-token conversation, about 30\% of the 3~GB of weights. Weights are shared across requests but every request has its own cache, so the cache grows with both context length and the number of users.
+
+Two levers shrink it. \emph{Eviction} keeps a subset of tokens and deletes the rest: StreamingLLM~\cite{xiao2024streamingllm} keeps the first few ``sink'' tokens and a recent window; H2O~\cite{zhang2023h2o} keeps tokens with high cumulative attention; SnapKV~\cite{li2024snapkv} keeps the tokens that an observation window at the end of the prompt attends to. Eviction is irreversible and is decided before the answer's queries exist. \emph{Quantization}, as in KIVI~\cite{liu2024kivi}, keeps every token at low precision. It spends as many bits on irrelevant tokens as on the answer, and it has a floor: with a 16-bit scale and offset per group of 32 values, 2-bit storage costs 3 bits per value, or 18.75\% of the original. Below that, tokens must be dropped.
+
+Attention is very uneven, so we ask whether bits should be too. We treat compression as a rate--distortion problem: given a byte budget, assign each token in each layer and KV head one of four tiers (16-bit, 4-bit, 2-bit, evicted) to minimise an importance-weighted error. The idea of keeping less important tokens at low precision rather than evicting them was proposed by MiKV~\cite{yang2024mikv}. This project contributes:
+\begin{itemize}
+  \item an allocator over four tiers, \emph{including eviction}, with a byte budget that is guaranteed rather than approximate, which reaches 5--10\% of the cache, below the uniform-quantization floor;
+  \item a controlled comparison in which the tiered method and the strongest eviction baseline use \emph{identical} importance scores at equal accounted memory, so the gap isolates the allocation;
+  \item ablations separating the contribution of the score, neighbour pooling, the 2-bit tier and key versus value precision;
+  \item a stress test that compresses before the question is seen, which locates where the method stops working.
+\end{itemize}
+
+%% ---------------------------------------------------------------------------
+\section{Related Work}
+
+\paragraph{Eviction.} StreamingLLM~\cite{xiao2024streamingllm} observed that initial tokens act as attention sinks and keeps them with a sliding window of recent tokens. H2O~\cite{zhang2023h2o} keeps ``heavy hitters'', tokens with large accumulated attention, plus recent tokens. SnapKV~\cite{li2024snapkv} found that the attention of an observation window at the end of the prompt predicts which prompt positions each head will need during generation, and keeps clustered positions selected by pooled window attention. Our importance score follows SnapKV's idea; our ``SnapKV-style'' baseline uses exactly our scores (Section~\ref{sec:setup}).
+
+\paragraph{Quantization.} KIVI~\cite{liu2024kivi} showed that keys should be quantized per channel and values per token, and reached 2 bits without tuning. We adopt its grouping (groups of 32) and use uniform 2- and 4-bit KIVI-style caches as baselines.
+
+\paragraph{Mixed precision.} MiKV~\cite{yang2024mikv} is the closest work: it retains the KV pairs that an eviction policy (H2O in its experiments) would drop, at INT2--INT4, and keeps important pairs at high precision, with an outlier-balancing step for keys. Because no token is fully evicted, its smallest reported cache is about 16--20\% of the original. KVmix~\cite{li2025kvmix} assigns bit widths per layer from gradient-based importance. Our allocator differs from MiKV in three ways: it includes eviction as a tier, so it can go below the quantization floor; it uses window (question-aware) scores rather than cumulative attention; and it solves an explicit budgeted allocation over four tiers per token, layer and KV head.
+
+%% ---------------------------------------------------------------------------
+\section{Method}
+
+The pipeline runs between prefill and decoding: (1) prefill the prompt while recording importance; (2) allocate a tier to every (layer, KV head, token) under the byte budget; (3) apply the plan to the cache; (4) generate from the compressed cache.
+
+\subsection{Importance scores}
+For each layer and query head we take the attention weights of the last $w{=}64$ prompt queries over all earlier tokens and sum them over those queries. Qwen2.5 uses grouped-query attention~\cite{ainslie2023gqa}: six query heads share each KV head, and the cache can only keep or drop a token per KV head, so we also sum over the six query heads of each group. Following SnapKV, scores are max-pooled along the sequence (kernel 7) so that neighbouring tokens of an important phrase survive together. Within each head the pooled scores are normalised to sum to one.
+
+Fused attention kernels (SDPA) never materialise attention weights. We register a custom attention function through the \texttt{transformers} attention interface that returns the stock SDPA output unchanged (bit-identical, tested) and separately recomputes $\mathrm{softmax}(q_{\text{win}}K^\top/\sqrt{d})$ for the 64 window rows only: about 50~MB per layer at 16k tokens instead of about 13~GB for the full matrix. It matches eager attention to $10^{-7}$.
+
+\subsection{Cost model}
+Table~\ref{tab:tiers} lists the tiers. Costs include each group's 16-bit scale and offset (groups of 32; keys per channel, values per token, as in KIVI). One 16-bit token costs as much as five 2-bit tokens, so the real choice is between keeping a few tokens exactly and many tokens roughly. Memory is \emph{accounted}: every method is charged by the same formula and held to the same budget.
+
+\begin{table}[t]
+  \caption{Tiers and their accounted cost (groups of 32 values, 16-bit scale and offset per group).}
+  \label{tab:tiers}
+  \begin{tabular}{lll}
+    \toprule
+    Tier & Bits per value (incl.\ overhead) & Cost vs.\ bf16 \\
+    \midrule
+    16-bit & 16 & 100\% \\
+    4-bit & 5 & 31.25\% \\
+    2-bit & 3 & 18.75\% \\
+    evicted & 0 & 0\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Allocation}
+Attention output is a weighted average $\sum_j w_j v_j$, so an error on token $j$ is scaled by its weight $w_j$ (exactly for values, to first order for keys). Modelling a $b$-bit uniform quantizer over a unit range as distortion $\varepsilon(b) = 1/(12(2^b-1)^2)$ and eviction as $\varepsilon(0)=1/12$, we minimise
+\begin{equation}
+  \sum_j s_j^{\,p}\,\varepsilon(b_j) \quad \text{s.t.} \quad \sum_j \mathrm{cost}(b_j) \le B,
+\end{equation}
+with $s_j$ the normalised score and $p{=}2$. In the continuous limit, minimising $\sum_j w_j^2 2^{-2b_j}$ under a bit budget gives $b_j = \log_2 w_j + c$ (reverse water-filling): each doubling of importance earns one more bit, and tokens below the water level get none.
+
+The discrete allocator works in two stages. First it chooses $K$, the number of tokens each KV head keeps; $K$ is shared by all heads because the cache tensor is rectangular, but each head keeps its own top-$K$ tokens. For each of 24 candidate values of $K$, kept tokens start at 2 bits and the allocator greedily buys the upgrade ($2{\to}4$ or $4{\to}16$) with the largest distortion reduction per byte until the budget is spent; the $K$ with the lowest total modelled distortion wins. The first four tokens (attention sinks) and the last 64 are always kept at 16 bits. Group-rounding of key statistics is reserved up front in the worst case, so the final plan is guaranteed to fit the budget in one pass.
+
+\subsection{Applying the plan}
+Quantization is \emph{simulated}: each entry is rounded to its tier's grid and written back in bf16. The model therefore sees exactly the precision loss of packed low-bit storage, but GPU memory for quantized tiers is computed, not measured; evicted entries are physically removed. Keys already carry their rotary positions, so after eviction we pass each new token's true position. We hold back the last prompt token during prefill and feed it through the compressed cache, so the first answer token is also computed from the compressed cache.
+
+%% ---------------------------------------------------------------------------
+\section{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Model and hardware.} Qwen2.5-1.5B-Instruct~\cite{qwen2025qwen25}, bf16, one NVIDIA A100 (40~GB) on NYU's cloud-bursting cluster; \texttt{torch} 2.9.1, \texttt{transformers} 5.23.0.
+
+\paragraph{Needle in a haystack.} Following~\cite{kamradt2023needle}, a sentence ``The special magic number for \emph{city} is \emph{n}.'' with a random city (from 20) and a random 7-digit number is inserted at a sentence boundary at depth $\in\{0.1,\dots,0.9\}$ of a WikiText-103~\cite{merity2017wikitext} passage. The chat-formatted prompt ends with the question and has exactly 4k, 8k or 16k tokens; 3 lengths $\times$ 9 depths $\times$ 5 repeats give 135 prompts. An answer (greedy, up to 16 tokens) is correct if it contains the number. Each prompt is prefilled once and each method is applied to a copy of the cache.
+
+\paragraph{Perplexity.} Sixty WikiText passages (20 each at 4k, 8k and 16k tokens). The prefix is compressed and the next 256 real tokens are scored with teacher forcing; we report the increase in mean negative log-likelihood ($\Delta$NLL, nats per token) over the full cache. No question appears anywhere.
+
+\paragraph{Question after compression.} The same needle prompts (54 prompts at 4k and 16k, a separate seed), but the document is compressed \emph{before} the question is appended, so the scoring window contains ordinary text.
+
+\paragraph{Baselines and budgets.} Full cache; uniform KIVI-style 4-bit (31.25\%) and 2-bit (18.75\%); StreamingLLM (4 sinks + recent); H2O (half heavy hitters by cumulative attention, half recent; applied once after prefill); and \emph{SnapKV-style} eviction, which keeps the top tokens by \emph{our} scores at 16 bits. Tiered and SnapKV-style therefore differ only in the allocation. Budgets: 5, 10, 20, 30 and 50\% of the full cache, accounted identically for all methods.
+
+\paragraph{Statistics.} 95\% Wilson intervals~\cite{wilson1927} for accuracies; exact McNemar tests~\cite{mcnemar1947} for paired comparisons on the same prompts; paired bootstrap intervals over passages for $\Delta$NLL.
+
+\paragraph{Verification.} Unit tests (71) check that an all-16-bit plan reproduces the original logits bit-exactly, that eviction equals masking the evicted tokens, that the custom attention function matches eager attention, and that every plan fits its budget. An independent re-run reproduced all 3,105 needle answers (135 prompts $\times$ 23 configurations) identically. One early run was corrupted by two concurrent jobs writing the same results file; we added a file lock and per-row consistency checks and re-ran the sweep cleanly.
+
+%% ---------------------------------------------------------------------------
+\section{Results}
+
+\subsection{Retrieval at equal memory}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/rate_distortion.png}
+  \caption{Needle retrieval accuracy versus accounted memory (135 prompts; shaded: 95\% Wilson intervals). Uniform quantization appears as single points because its memory is fixed by the bit width.}
+  \label{fig:rd}
+\end{figure}
+
+\begin{table}[t]
+  \caption{Needle retrieval accuracy (135 prompts). Full cache: 100\%; uniform 4-bit (31.25\% memory): 100\%; uniform 2-bit (18.75\%): 81\%.}
+  \label{tab:main}
+  \begin{tabular}{lrrrrr}
+    \toprule
+    Memory & 5\% & 10\% & 20\% & 30\% & 50\% \\
+    \midrule
+    Tiered (ours) & \textbf{39} & \textbf{82} & \textbf{98} & \textbf{100} & \textbf{100} \\
+    SnapKV-style & 5 & 20 & 53 & 81 & 96 \\
+    StreamingLLM & 0 & 3 & 15 & 26 & 54 \\
+    H2O & 0 & 0 & 5 & 11 & 22 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Figure~\ref{fig:rd} and Table~\ref{tab:main} show the main result. Tiered compression beats every eviction baseline at every budget (exact McNemar $p<10^{-4}$; against SnapKV-style at 50\%, $p=0.03$). At 10\% memory it answers 82\% of prompts against 20\% for SnapKV-style; on the same prompts, 84 were answered only by tiered and none only by SnapKV-style. Because the two methods share their scores, this gap is due to spending the budget on many tokens at 2--4 bits rather than few at 16 bits.
+
+Against uniform quantization the result is a tie, not a win: tiered at 10\% (82\%) and uniform 2-bit at 18.75\% (81\%) are statistically indistinguishable ($p=0.88$). The practical point is that uniform quantization cannot go below 18.75\%; tiered matches it with 47\% less memory and is the only method that works at 5--10\%.
+
+\subsection{Failure by position}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/depth_heatmaps.png}
+  \caption{Accuracy by needle depth (columns) and memory budget (rows), 15 prompts per cell. StreamingLLM and H2O succeed only when the needle lies inside their recent window.}
+  \label{fig:depth}
+\end{figure*}
+
+Figure~\ref{fig:depth} splits accuracy by needle depth. StreamingLLM keeps the last fraction $r$ of the prompt, so it can only find needles at depth $\ge 1-r$; H2O spends half its budget on recent tokens, giving depth $\ge 1-r/2$. The observed edges land where this arithmetic predicts (e.g.\ StreamingLLM at 50\% turns on exactly at depth 0.5), which also checks that the eviction code keeps what it claims to. Tiered compression has no positional pattern.
+
+\subsection{Why it works: ablations}
+
+\begin{table}[t]
+  \caption{Ablations at 10\% memory (54 prompts, 4k and 16k tokens, separate seed). Rows 1--2 are the methods themselves on this prompt set.}
+  \label{tab:ablation}
+  \begin{tabular}{lr}
+    \toprule
+    Variant & Accuracy \\
+    \midrule
+    Tiered (window scores, mixed precision) & 85\% \\
+    SnapKV-style (window scores, eviction only) & 28\% \\
+    Tiered with H2O's cumulative scores & 0\% \\
+    Tiered without neighbour pooling & 28\% \\
+    Tiered without the 2-bit tier & 70\% \\
+    Tiered with distortion exponent $p=1$ & 83\% \\
+    \midrule
+    \multicolumn{2}{l}{\emph{At 25\% memory:} 4-bit keys + 2-bit values 100\%;} \\
+    \multicolumn{2}{l}{\quad 2-bit keys + 4-bit values 87\%; 2-bit both 87\%} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:ablation} separates the components. Both the score and the mixed-precision allocation are necessary: window scores with eviction only give 28\%, and our allocator fed H2O's cumulative scores gives 0\% at 10\% (0\%, 0\% and 28\% at 5, 10 and 20\%). Mixed precision multiplies the value of a good score but cannot rescue a bad one. Neighbour pooling is essential (85\%$\to$28\% without it). Removing the 2-bit tier costs 15 points ($p=0.04$); the distortion exponent does not matter. Keys need the bits more than values: at equal memory, 4-bit keys with 2-bit values retrieve every needle, while the reverse is no better than 2 bits for both. This matches the softmax argument: key errors pass through an exponential and can change which tokens receive attention, while value errors are linear.
+
+\subsection{Case study: what each method keeps}
+
+\begin{table}[t]
+  \caption{Share of (layer, KV head) cache entries that still hold each token of the needle (one 8k prompt, depth 0.1, 20\% memory).}
+  \label{tab:case}
+  \begin{tabular}{lrrr}
+    \toprule
+    Token & H2O & SnapKV-style & Tiered \\
+    \midrule
+    ``\,number'' & 38\% & 71\% & 93\% \\
+    ``\,is'' & 66\% & 71\% & 93\% \\
+    ``5'' & 2\% & 71\% & 88\% \\
+    ``3'' & 4\% & 70\% & 86\% \\
+    ``5'' & 0\% & 50\% & 73\% \\
+    ``0'' & 4\% & 36\% & 70\% \\
+    ``.'' & 64\% & 68\% & 89\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:case} explains H2O's failure. Its heavy hitters do reach the needle sentence: structural tokens such as ``is'' and the full stop survive in about two thirds of heads. But the digits survive in 0--4\%. Cumulative attention rewards tokens that every query glances at, not the tokens that only the question needs. For every method, the middle digits are the weakest tokens. Tiered keeps every token of the fact in more heads, mostly at 2--4 bits.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.85\textwidth]{figures/budget_sweep_10pct.png}
+  \caption{One 4k-token demo prompt at 10\% memory. Strips: share of cache entries holding each 16-token stretch; bars: how entries are stored. With the same scores, SnapKV-style keeps 10\% of entries at 16 bits; tiered keeps 36\%, mostly at 2--4 bits, and answers correctly.}
+  \label{fig:sweep}
+\end{figure*}
+
+Figure~\ref{fig:sweep} shows the same effect on a single prompt from the live demo. Sweeping the budget from 3\% to 50\% on this prompt, tiered answers correctly from 10\% memory and SnapKV-style from 23\%; both begin to answer once the fact is held in roughly 70--75\% of heads, and tiered reaches that coverage with less than half the memory. This is one example; the aggregate results are in Table~\ref{tab:main}.
+
+\subsection{Plain-text continuation}
+
+\begin{table}[t]
+  \caption{Extra negative log-likelihood over the full cache (nats per token; 60 WikiText passages, 256-token continuations). Lower is better. Uniform 2-bit (18.75\% memory): +0.072.}
+  \label{tab:ppl}
+  \begin{tabular}{lrrr}
+    \toprule
+    Memory & 5\% & 10\% & 20\% \\
+    \midrule
+    Tiered (ours) & \textbf{+0.046} & \textbf{+0.018} & \textbf{+0.010} \\
+    SnapKV-style & +0.123 & +0.066 & +0.029 \\
+    H2O & +0.120 & +0.068 & +0.029 \\
+    StreamingLLM & +0.140 & +0.076 & +0.035 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The needle task favours window scores because the question at the end points at the answer. Perplexity removes that advantage: there is no question, and the scoring window is ordinary text. Tiered still does the least damage (Table~\ref{tab:ppl}). At 10\% memory perplexity rises by 1.8\% ($e^{0.018}$) against 6.8\% for SnapKV-style, about three quarters of the damage removed. Paired bootstrap intervals on tiered's advantage exclude zero at every budget up to 30\%; all methods tie at 50\%. Tiered at 10\% also does less damage than uniform 2-bit at 18.75\% (+0.018 vs +0.072), which suggests the scores add value beyond keeping many tokens. The effects are small in absolute terms.
+
+\subsection{Where it fails: the question after compression}
+
+\begin{table}[t]
+  \caption{Accuracy when the document is compressed before the question is seen (54 prompts). Arrows: question in the prompt $\to$ question after compression. Uniform 2-bit (18.75\%): 87\%$\to$89\%.}
+  \label{tab:qafter}
+  \begin{tabular}{lll}
+    \toprule
+    Memory & Tiered & SnapKV-style \\
+    \midrule
+    5\% & 37\% $\to$ 2\% & 6\% $\to$ 0\% \\
+    10\% & 85\% $\to$ 13\% & 28\% $\to$ 2\% \\
+    20\% & 100\% $\to$ 52\% & 57\% $\to$ 9\% \\
+    30\% & --- $\to$ 80\% & --- $\to$ 17\% \\
+    50\% & --- $\to$ 98\% & --- $\to$ 39\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Every importance score is a prediction: it measures attention from the prompt's last 64 queries and uses it as a stand-in for the attention of answer tokens that do not exist yet. Table~\ref{tab:qafter} tests that prediction. When the question arrives after compression, tiered accuracy at 10\% falls from 85\% to 13\%, and uniform 2-bit, which does not depend on scores, is unaffected (89\%) and wins clearly ($p<10^{-4}$). At 30\% uniform 4-bit (100\%) beats tiered (80\%). Tiered still beats every eviction method from 20\% up (52\% at 20\% against 9\% for SnapKV-style, 20\% for StreamingLLM and 9\% for H2O), because it keeps many tokens at 2 bits, but below about 19\% memory no method works without the question. We wrote down predictions before this run (uniform and StreamingLLM unchanged; SnapKV-style and tiered worse); all held, the drop being larger than expected.
+
+%% ---------------------------------------------------------------------------
+\section{Discussion and Limitations}
+
+\paragraph{When to use it.} Tiered compression is query-aware. When the question is known at compression time (a long document followed by a question) it dominates eviction and matches uniform 2-bit quantization at about half the memory. When the question arrives later (multi-turn chat, a document reused across questions) uniform quantization should be preferred wherever its memory fits.
+
+\paragraph{Limitations.} One 1.5B model; a synthetic retrieval task and WikiText perplexity only. Quantization is simulated, so the memory of quantized tiers is accounted rather than measured, and we make no speed claims; real savings would need packed mixed-precision storage and attention kernels that read several tiers at once. Compression is one-shot after the prompt, and H2O is applied the same way rather than continuously during generation. The protected tokens (4 sinks + 64 recent at 16 bits) are a fixed overhead that dominates at small budgets for short prompts. Keys and values receive the same tier although keys matter more (Table~\ref{tab:ablation}).
+
+\paragraph{Future work.} A learned or query-agnostic importance predictor for questions that arrive later; asymmetric key/value tiers; a no-eviction floor when the query is unknown; packed kernels to measure real memory and latency.
+
+%% ---------------------------------------------------------------------------
+\section{Conclusion}
+
+At equal memory, spending the KV-cache budget by attention-based importance across 16-, 4- and 2-bit tiers and eviction retrieves a hidden fact far more reliably than eviction with the same scores (82\% vs 20\% at 10\% memory), matches uniform 2-bit quantization with about half the memory, and still helps on plain text. It needs a good score, and it needs the question: when the question arrives after compression, uniform quantization is the better choice. Code, configurations, results and a runnable demo are at \url{https://github.com/ok2287-nyu/kv-tiering}.
+
+\begin{acks}
+Use of AI assistance: code and drafts of this report were written with the help of an AI assistant (Claude, Anthropic), as permitted by the course. The author designed the study with it, ran all experiments, reviewed the code and results, and is responsible for every claim.
+\end{acks}
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+
+\end{document}
